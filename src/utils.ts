@@ -49,6 +49,7 @@ export const REDIS_KEY = {
   secret: prefix('secret'),
   packages: prefix('pkgs'),
   package: prefix('pkg:'),
+  lock: prefix('lock:'),
   token: prefix('token:'),
 };
 

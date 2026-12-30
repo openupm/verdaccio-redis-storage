@@ -385,6 +385,113 @@ describe('redis storage unit test', () => {
       });
     });
 
+    describe('concurrent updates', () => {
+      const lockKey = REDIS_KEY.lock + pkg1.name;
+      let storage: StoragePluginManager;
+      let otherStorage: StoragePluginManager;
+      let otherClient;
+
+      const create = (target: StoragePluginManager, pkg: any = pkg1): Promise<any> =>
+        new Promise(resolve => target.createPackage(pkg1.name, pkg, resolve));
+      const save = (target: StoragePluginManager, pkg: any): Promise<any> =>
+        new Promise(resolve => target.savePackage(pkg1.name, pkg, resolve));
+      // Like Verdaccio, save through another instance than the one that runs the update
+      const update = (target: StoragePluginManager, change: (pkg: any) => Promise<void> | void): Promise<any> =>
+        new Promise(resolve =>
+          target.updatePackage(
+            pkg1.name,
+            async (pkg, cb) => {
+              try {
+                await change(pkg);
+                cb(null);
+              } catch (err) {
+                cb(err as VerdaccioError);
+              }
+            },
+            (name, pkg, cb) =>
+              new StoragePluginManager(config, name, logger, target.redisClient, target.db).savePackage(name, pkg, cb),
+            pkg => pkg,
+            resolve
+          )
+        );
+
+      beforeEach(() => {
+        storage = packageStorage as StoragePluginManager;
+        // A second process that shares the same Redis
+        otherClient = new Redis(config);
+        const otherPlugin = new RedisStorage(config, { logger, config }, otherClient);
+        otherStorage = otherPlugin.getPackageStorage(pkg1.name) as StoragePluginManager;
+      });
+
+      afterEach(async () => {
+        await otherClient.quit();
+      });
+
+      test('should keep the changes of all concurrent updates', async () => {
+        await create(storage);
+        const tags = Array.from({ length: 10 }, (_, i) => `tag${i}`);
+        const errors = await Promise.all(
+          tags.map((tag, i) =>
+            update(i % 2 ? storage : otherStorage, async pkg => {
+              await new Promise(resolve => setTimeout(resolve, 5));
+              pkg['dist-tags'][tag] = '1.0.0';
+            })
+          )
+        );
+        expect(errors).toEqual(tags.map(() => null));
+        const pkg = await storage.readPackageAsync(pkg1.name);
+        expect(Object.keys(pkg['dist-tags'])).toEqual(expect.arrayContaining(tags));
+        expect(await redisStorage.redisClient.exists(lockKey)).toBe(0);
+      });
+
+      test('should create a package only once', async () => {
+        const errors = await Promise.all([
+          create(storage, { ...pkg1, readme: 'first' }),
+          create(otherStorage, { ...pkg1, readme: 'second' }),
+        ]);
+        expect(errors.filter(err => err === null)).toHaveLength(1);
+        expect(errors.find(err => err !== null).code).toBe(HTTP_STATUS.CONFLICT);
+        const pkg = await storage.readPackageAsync(pkg1.name);
+        expect(pkg.readme).toBe(errors[0] === null ? 'first' : 'second');
+      });
+
+      test('should wait for the lock of a dead process to expire', async () => {
+        await create(storage);
+        await redisStorage.redisClient.set(lockKey, 'dead', 'PX', 100);
+        expect(await update(storage, pkg => void (pkg.readme = 'updated'))).toBeNull();
+        expect((await storage.readPackageAsync(pkg1.name)).readme).toBe('updated');
+      });
+
+      test('should not save an update that lost its lock', async () => {
+        await create(storage);
+        const err = await update(storage, async pkg => {
+          pkg.readme = 'late';
+          // The lock expired and another process took it
+          await redisStorage.redisClient.set(lockKey, 'other');
+        });
+        expect(err.code).toBe(HTTP_STATUS.SERVICE_UNAVAILABLE);
+        expect((await storage.readPackageAsync(pkg1.name)).readme).not.toBe('late');
+        expect(await redisStorage.redisClient.get(lockKey)).toBe('other');
+      });
+
+      test('should refuse a save while another update holds the lock', async () => {
+        await create(storage);
+        await redisStorage.redisClient.set(lockKey, 'other');
+        const saveError = await save(otherStorage, { ...pkg1, readme: 'overwritten' });
+        expect(saveError.code).toBe(HTTP_STATUS.SERVICE_UNAVAILABLE);
+        expect((await storage.readPackageAsync(pkg1.name)).readme).not.toBe('overwritten');
+      });
+
+      test('should release the lock when the update fails', async () => {
+        await create(storage);
+        const err = await update(storage, () => {
+          throw getBadRequest('refused');
+        });
+        expect(err.code).toBe(HTTP_STATUS.BAD_REQUEST);
+        expect(await redisStorage.redisClient.exists(lockKey)).toBe(0);
+      });
+    });
+
     test('should delete package file', done => {
       const storage = packageStorage as ILocalPackageManager;
       const pkgName = pkg1.name;

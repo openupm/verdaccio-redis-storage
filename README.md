@@ -49,8 +49,15 @@ Redis is an in-memory database that is not good at dealing with large tarball fi
 | token        | hash       | ve:token:$user      | $tokenKey    |                |
 | package.json | hash       | ve:pkg:$packageName | package.json |                |
 | tarball      | hash       | ve:pkg:$packageName | $fileName    | base64 encoded |
+| lock         | string     | ve:lock:$packageName | -           | held during an update, expires after 30s |
 
 Data are stored with prefix `ve:` (`testve:` for test mode).
+
+## Concurrent updates
+
+Several Verdaccio processes can share one Redis. `package.json` is locked while it is updated, so concurrent publishes of a package wait for each other instead of overwriting each other. An update that cannot get the lock within 40 seconds, or that loses it before it is saved, fails with a 503 error.
+
+All processes must run a version of this plugin that takes the lock. The `restore` command writes to Redis without it.
 
 ## Dump and restore
 
