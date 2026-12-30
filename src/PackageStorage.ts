@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { Readable } from 'stream';
 
 import {
@@ -17,6 +18,11 @@ import { RedisOptions } from 'ioredis';
 
 import { REDIS_KEY, wrapError, bufferStreamToBase64String, PACKAGE_JSON_FILE } from './utils';
 import Database from './db';
+import { lockPackage, unlockPackage, savePackageIfAllowed } from './lock';
+
+// The lock token of the current update. Verdaccio saves through another instance of this class,
+// so the token follows the async context of the update handler.
+const currentLock = new AsyncLocalStorage<string>();
 
 export default class StoragePluginManager implements ILocalPackageManager {
   public logger: Logger;
@@ -34,7 +40,8 @@ export default class StoragePluginManager implements ILocalPackageManager {
   }
 
   /**
-   * Handle a metadata update and
+   * Handle a metadata update. The package is locked from the read to the end of the write,
+   * across all the processes that share this Redis.
    * @param pkgName
    * @param updateHandler
    * @param onWrite
@@ -48,36 +55,61 @@ export default class StoragePluginManager implements ILocalPackageManager {
     transformPackage: PackageTransformer,
     callback: CallbackAction
   ): void {
-    this.logger.debug({ pkgName }, '[verdaccio/redis] createPackage @{pkgName}');
-    const key = REDIS_KEY.package + pkgName;
-    this.redisClient
-      .hget(key, PACKAGE_JSON_FILE)
-      .then(data => {
-        // Check existence
-        if (data === null) {
-          callback(getNotFound(`package ${pkgName}'s package.json not found`));
+    this.logger.debug({ pkgName }, '[verdaccio/redis] updatePackage @{pkgName}');
+    this.updatePackageAsync(pkgName, updateHandler, onWrite, transformPackage).then(
+      result => (callback as (...args: any[]) => void)(null, ...result),
+      err => callback(wrapError(err))
+    );
+  }
+
+  private async updatePackageAsync(
+    pkgName: string,
+    updateHandler: StorageUpdateCallback,
+    onWrite: StorageWriteCallback,
+    transformPackage: PackageTransformer
+  ): Promise<any[]> {
+    const token = await lockPackage(this.redisClient, pkgName);
+    let result: any[];
+    try {
+      const pkg = await this.readPackageAsync(pkgName);
+      result = await currentLock.run(token, () =>
+        this.runUpdate(pkgName, pkg, updateHandler, onWrite, transformPackage)
+      );
+    } catch (err) {
+      await unlockPackage(this.redisClient, pkgName, token).catch(unlockErr => {
+        this.logger.warn({ pkgName, err: unlockErr }, '[verdaccio/redis] failed to unlock @{pkgName}: @{err}');
+      });
+      throw err;
+    }
+    // A failed release is an error: the lock no longer protected the update
+    await unlockPackage(this.redisClient, pkgName, token);
+    return result;
+  }
+
+  private runUpdate(
+    pkgName: string,
+    pkg: Package,
+    updateHandler: StorageUpdateCallback,
+    onWrite: StorageWriteCallback,
+    transformPackage: PackageTransformer
+  ): Promise<any[]> {
+    const token = currentLock.getStore() as string;
+    return new Promise((resolve, reject) => {
+      const done: CallbackAction = (err, ...result) => (err ? reject(err) : resolve(result));
+      updateHandler(pkg, err => {
+        if (err) {
+          done(err);
           return;
         }
-        // Parse JSON
-        let parsed: Package | null = null;
         try {
-          parsed = JSON.parse(data as string) as Package;
-        } catch (err) {
-          callback(getBadData(`package ${pkgName}'s package.json is not a valid JSON`));
-          return;
-        }
-        const pkg = parsed as Package;
-        // Update package
-        updateHandler(pkg, err => {
-          if (err) {
-            callback(wrapError(err));
-            return;
-          }
           const next = transformPackage(pkg);
-          onWrite(pkgName, next, callback);
-        });
-      })
-      .catch(err => callback(wrapError(err)));
+          // The handler may call back from another async context
+          currentLock.run(token, () => onWrite(pkgName, next, done));
+        } catch (err) {
+          done(err);
+        }
+      });
+    });
   }
 
   /**
@@ -140,12 +172,12 @@ export default class StoragePluginManager implements ILocalPackageManager {
     try {
       this.logger.debug({ pkgName }, '[verdaccio/redis] createPackage @{pkgName}');
       const key = REDIS_KEY.package + pkgName;
-      // Check exist package
-      const data = await this.redisClient.hget(key, PACKAGE_JSON_FILE);
-      if (data !== null) {
+      // Create only if missing, in one step
+      const created = await this.redisClient.hsetnx(key, PACKAGE_JSON_FILE, JSON.stringify(pkg));
+      if (!created) {
         throw getConflict(`package ${pkgName} already exist`);
       }
-      await this.savePackageAsync(pkgName, pkg);
+      await this.db.setStat(pkgName);
     } catch (err) {
       throw wrapError(err);
     }
@@ -154,6 +186,7 @@ export default class StoragePluginManager implements ILocalPackageManager {
   /**
    * Perform write an object to the storage.
    * Similar to updatePackage but without middleware handlers
+   * Refused while another update holds the lock of the package
    * @param pkgName package name
    * @param pkg package metadata
    * @param callback
@@ -167,9 +200,7 @@ export default class StoragePluginManager implements ILocalPackageManager {
   private async savePackageAsync(pkgName: string, pkg: Package): Promise<void> {
     try {
       this.logger.debug({ pkgName }, '[verdaccio/redis] savePackage @{pkgName}');
-      const key = REDIS_KEY.package + pkgName;
-      const data = JSON.stringify(pkg);
-      await this.redisClient.hset(key, PACKAGE_JSON_FILE, data);
+      await savePackageIfAllowed(this.redisClient, pkgName, JSON.stringify(pkg), currentLock.getStore());
       await this.db.setStat(pkgName);
     } catch (err) {
       throw wrapError(err);
